@@ -60,8 +60,8 @@ std::unique_ptr<CConfig> MakeNemoConfig(const std::string& gas_model, const std:
   return std::make_unique<CConfig>(ss, SU2_COMPONENT::SU2_CFD, false);
 }
 
-std::unique_ptr<CConfig> MakeAir7Config() {
-  return MakeNemoConfig("AIR-7", "1.0E-14, 0.76699999945, 0.233, 1.0E-12, 1.0E-12, 1.0E-12, 5.47E-10");
+std::unique_ptr<CConfig> MakeAir7Config(const std::string& transport_model = "WILKE") {
+  return MakeNemoConfig("AIR-7", "1.0E-14, 0.76699999945, 0.233, 1.0E-12, 1.0E-12, 1.0E-12, 5.47E-10", transport_model);
 }
 
 struct State2D {
@@ -428,4 +428,126 @@ TEST_CASE("CSU2TCLib GUPTA-YOS thermal conductivity without electrons of AIR-7 i
     CHECK(k_air7[0] == Approx(k_air5[0]).epsilon(1e-6));
     CHECK(k_air7[1] == Approx(k_air5[1]).epsilon(1e-6));
   }
+}
+
+TEST_CASE("CSU2TCLib GUPTA-YOS viscosity of NO decreases when electrons are added", "[CSU2TCLib][NEMO]") {
+  auto config = MakeAir7Config("GUPTA-YOS");
+  CSU2TCLib gas(config.get(), 2, true);
+
+  /*--- 1000 electrons for each NO. They have almost no momentum, but they shorten the free path of NO. ---*/
+  const su2double T = 5000.0, rho_NO = 1e-3, rho_e = 1000.0 * rho_NO * 5.4858e-4 / 30.0;
+  const su2double zero = 1e-30;
+  std::vector<su2double> rhos = {zero, zero, zero, rho_NO, zero, zero, zero};
+  gas.SetTDStateRhosTTv(rhos, T, T);
+  const su2double mu_NO = gas.GetViscosity();
+  rhos[0] = rho_e;
+  gas.SetTDStateRhosTTv(rhos, T, T);
+  const su2double mu_NO_e = gas.GetViscosity();
+
+  INFO("mu without electrons = " << mu_NO << ", with electrons = " << mu_NO_e);
+  CHECK(mu_NO_e < 0.9 * mu_NO);
+}
+
+TEST_CASE("CSU2TCLib GUPTA-YOS viscosity uses the electron temperature for pairs with an electron",
+          "[CSU2TCLib][NEMO]") {
+  auto config = MakeAir7Config("GUPTA-YOS");
+  CSU2TCLib gas(config.get(), 2, true);
+
+  /*--- The electrons add a term to 1 / mu of NO that depends on Tve, but not on T. ---*/
+  const su2double rho_NO = 1e-3, rho_e = 1000.0 * rho_NO * 5.4858e-4 / 30.0, zero = 1e-30;
+  auto added = [&](const su2double T, const su2double Tve) {
+    std::vector<su2double> rhos = {zero, zero, zero, rho_NO, zero, zero, zero};
+    gas.SetTDStateRhosTTv(rhos, T, Tve);
+    const su2double mu_NO = gas.GetViscosity();
+    rhos[0] = rho_e;
+    gas.SetTDStateRhosTTv(rhos, T, Tve);
+    return su2double(1.0 / gas.GetViscosity() - 1.0 / mu_NO);
+  };
+  CHECK(added(5000.0, 3000.0) == Approx(added(8000.0, 3000.0)).epsilon(0.01));
+  CHECK(std::abs(added(5000.0, 3000.0) / added(5000.0, 8000.0) - 1.0) > 0.1);
+}
+
+TEST_CASE("CSU2TCLib GUPTA-YOS Coulomb cross sections agree with Gupta et al. (1990)", "[CSU2TCLib][NEMO]") {
+  auto config = MakeAir7Config("GUPTA-YOS");
+  CSU2TCLib gas(config.get(), 2, true);
+
+  /*--- Gas of NO+ and electrons with the cross sections of NASA RP-1232, Eqs. (23), (43a), and (43b). In the two
+   * models the cross sections (2,2) have the factors pi / 2 and 1.29 to 1.36. The factors of (1,1) are pi / 2 and
+   * 0.795, because Gupta et al. use effective values, so that the diffusion coefficients only agree within a factor
+   * of 2. CGS units. ---*/
+  const double kb = 1.3806503e-16, e = 4.8032047e-10, Na = 6.0221415e23, Me = 5.4858e-4, Mi = 30.0061;
+  const su2double zero = 1e-30;
+
+  for (const double T : {5000.0, 10000.0, 20000.0}) {
+    for (const double n : {1e12, 1e14}) {
+      std::vector<su2double> rhos = {n * Me / Na * 1e3, zero, zero, zero, zero, zero, n * Mi / Na * 1e3};
+      gas.SetTDStateRhosTTv(rhos, T, T);
+
+      const double kT = kb * T;
+      const double lambda = sqrt(9.0 * pow(kT, 3) / (4.0 * PI_NUMBER * pow(e, 6) * n) +
+                                 16.0 * pow(kT, 2) / (pow(e, 4) * pow(n, 2.0 / 3.0)));
+      const double Qc = pow(e * e / kT, 2) * log(lambda);
+      auto root = [&](double M1, double M2) { return sqrt(2.0 * M1 * M2 / (PI_NUMBER * Na * kT * (M1 + M2))); };
+
+      INFO("T = " << T << ", n = " << n);
+
+      /*--- Ion and ion, (2,2). The viscosity is that of the ions, g / (cm s) to kg / (m s). ---*/
+      const double mu = Mi / Na / (16.0 / 5.0 * root(Mi, Mi) * 1.36 * Qc) * 0.1;
+      CHECK(gas.GetViscosity() == Approx(mu).epsilon(0.25));
+
+      /*--- Electron and electron, electron and ion, (2,2). Conductivity of the electrons, erg / (cm s K) to W / (m K),
+       * Eq. (78) of NASA TP-2867. ---*/
+      const double k_e = 15.0 / 4.0 * kb / (1.45 * 16.0 / 5.0 * 1.29 * Qc * (root(Me, Me) + root(Me, Mi))) * 1e-5;
+      CHECK(gas.GetThermalConductivities()[1] == Approx(k_e).epsilon(0.25));
+
+      /*--- Electron and ion, (1,1). In a binary mixture D_e = gam_t^2 Me Mi D_ei with gam_t = 2 n / (Na rho),
+       * cm^2 / s to m^2 / s. ---*/
+      const double D_ei = kT / (2.0 * n * kT * 8.0 / 3.0 * root(Me, Mi) * 0.795 * Qc);
+      const double D_e = pow(2.0 / (Me + Mi), 2) * Me * Mi * D_ei * 1e-4;
+      const su2double ratio = gas.GetDiffusionCoeff()[0] / D_e;
+      CHECK(ratio > 0.5);
+      CHECK(ratio < 2.0);
+    }
+  }
+}
+
+TEST_CASE("CSU2TCLib GUPTA-YOS Debye length uses the electron temperature", "[CSU2TCLib][NEMO]") {
+  auto config = MakeAir7Config("GUPTA-YOS");
+  CSU2TCLib gas(config.get(), 2, true);
+
+  /*--- The Debye length depends on Tve / ne. The viscosity of NO+ does not change if both are four times larger.
+   * There are only 0.01 to 0.04 electrons for each ion, so that their collisions with the ions do not matter. ---*/
+  const double zero = 1e-30, T = 10000.0, Tve = 4000.0, rho_ion = 5e-9, rho_e = 1e-15;
+  std::vector<su2double> rhos = {rho_e, zero, zero, zero, zero, zero, rho_ion};
+  gas.SetTDStateRhosTTv(rhos, T, Tve);
+  const su2double mu = gas.GetViscosity();
+  rhos[0] = 4.0 * rho_e;
+  gas.SetTDStateRhosTTv(rhos, T, 4.0 * Tve);
+  CHECK(gas.GetViscosity() == Approx(mu).epsilon(0.005));
+}
+
+TEST_CASE("CSU2TCLib GUPTA-YOS diffusion coefficients of a binary mixture with electrons are equal",
+          "[CSU2TCLib][NEMO]") {
+  auto config = MakeAir7Config("GUPTA-YOS");
+  CSU2TCLib gas(config.get(), 2, true);
+
+  /*--- D_ij = D_ji, also when the electrons have another temperature than N2. ---*/
+  std::vector<su2double> rhos = {1e-7, 1e-3, 0.0, 0.0, 0.0, 0.0, 0.0};
+  for (const su2double Tve : {3000.0, 8000.0}) {
+    gas.SetTDStateRhosTTv(rhos, 5000.0, Tve);
+    const std::vector<su2double> D = gas.GetDiffusionCoeff();
+    INFO("Tve = " << Tve);
+    CHECK(D[1] == Approx(D[0]).epsilon(1e-6));
+  }
+}
+
+TEST_CASE("CSU2TCLib GUPTA-YOS transport coefficients are finite without electrons", "[CSU2TCLib][NEMO]") {
+  auto config = MakeAir7Config("GUPTA-YOS");
+  CSU2TCLib gas(config.get(), 2, true);
+
+  std::vector<su2double> rhos = {0.0, 0.07, 0.014, 0.005, 0.005, 0.006, 0.0};
+  gas.SetTDStateRhosTTv(rhos, 5000.0, 4000.0);
+  CHECK(std::isfinite(gas.GetViscosity()));
+  for (const auto& k : gas.GetThermalConductivities()) CHECK(std::isfinite(k));
+  for (const auto& D : gas.GetDiffusionCoeff()) CHECK(std::isfinite(D));
 }

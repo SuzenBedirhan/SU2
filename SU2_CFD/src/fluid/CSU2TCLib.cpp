@@ -1124,7 +1124,7 @@ CSU2TCLib::CSU2TCLib(const CConfig* config, unsigned short val_nDim, bool viscou
     Omega22(2,5,0) = -3.7969686E-03; Omega22(2,5,1) = 7.6789981E-02;  Omega22(2,5,2) = -7.3056809E-01; Omega22(2,5,3) = 3.3958171E+02;
     Omega22(2,6,0) = 0.0000000E+00;  Omega22(2,6,1) = 8.4737359E-02;  Omega22(2,6,2) = -1.7290488E+00; Omega22(2,6,3) = 1.2485194E+05;
     //NO
-    Omega22(3,0,0) = 0.0000000E+00;  Omega22(0,3,1) = 5.4444485E-02;  Omega22(0,3,2) = -1.2854128E+00; Omega22(0,3,3) = 1.3857556E+04;
+    Omega22(3,0,0) = 0.0000000E+00;  Omega22(3,0,1) = 5.4444485E-02;  Omega22(3,0,2) = -1.2854128E+00; Omega22(3,0,3) = 1.3857556E+04;
     Omega22(3,1,0) = -6.8237776E-03; Omega22(3,1,1) = 1.4360616E-01;  Omega22(3,1,2) = -1.1922240E+00; Omega22(3,1,3) = 1.2433086E+03;
     Omega22(3,2,0) = -6.8508672E-03; Omega22(3,2,1) = 1.5524564E-01;  Omega22(3,2,2) = -1.3479583E+00; Omega22(3,2,3) = 2.0037890E+03;
     Omega22(3,3,0) = -7.4942466E-03; Omega22(3,3,1) = 1.6626193E-01;  Omega22(3,3,2) = -1.4107027E+00; Omega22(3,3,3) = 2.3097604E+03;
@@ -1916,22 +1916,26 @@ su2double CSU2TCLib::ComputeCollisionCrossSection(unsigned iSpecies, unsigned jS
     const su2double kb_cgs = BOLTZMANN_CONSTANT * 1E7; // CGS unit of Boltzmann Constant 
     const su2double ne_cgs = Na * rhos[0] / MolarMass[0] * 1E-6; // CGS unit of electron number density
         
-    const su2double debyeLength = sqrt(kb_cgs * T / 4 / pi / ne_cgs / pow(e_cgs,2));
-    const su2double T_star = debyeLength / (pow(e_cgs,2) / (kb_cgs * T));
+    // The electrons do the shielding, so the Debye length depends on their temperature, also between two ions
+    const su2double debyeLength = sqrt(kb_cgs * Tve / 4 / pi / ne_cgs / pow(e_cgs,2));
+    const su2double b0 = pow(e_cgs,2) / (kb_cgs * T); // Distance at which the Coulomb energy is kT, in cm
+    const su2double T_star = debyeLength / b0;
 
     /*--- Compute the collisionion cross section ---*/
+    // Note: The cross section scales with (debyeLength / T_star)^2 (Palmer and Wright, 2003, doi:10.2514/2.6756),
+    //       which is b0^2. Written with b0 it has no inf/inf without electrons.
     // Note: Omega11 is used for diffusion, viscosity, translational, internal, and reaction components of
     //       thermal conductivity
     //       Omega22 is used for viscosity and translational components of thermal conductivity
 
     if (Omega11(iSpecies, jSpecies, 0) == 1.0 && d1) {
-      return 1E-20 * 5E15 * pi * pow((debyeLength / T), 2) * log(D1_a*T_star*(1 - C1_a * exp(-c1_a * T_star))+1);
+      return 1E-20 * 5E15 * pi * pow(b0, 2) * log(D1_a*T_star*(1 - C1_a * exp(-c1_a * T_star))+1);
     } if (Omega11(iSpecies, jSpecies, 0) == -1.0 && d1) {
-      return 1E-20 * 5E15 * pi * pow((debyeLength / T), 2) * log(D1_r*T_star*(1 - C1_r * exp(-c1_r * T_star))+1);
+      return 1E-20 * 5E15 * pi * pow(b0, 2) * log(D1_r*T_star*(1 - C1_r * exp(-c1_r * T_star))+1);
     } else if (Omega22(iSpecies, jSpecies, 0) == 1.0 && !d1) {
-      return 1E-20 * 5E15 * pi * pow((debyeLength / T), 2) * log(D2_a*T_star*(1 - C2_a * exp(-c2_a * T_star))+1);
+      return 1E-20 * 5E15 * pi * pow(b0, 2) * log(D2_a*T_star*(1 - C2_a * exp(-c2_a * T_star))+1);
     } else {
-      return 1E-20 * 5E15 * pi * pow((debyeLength / T), 2) * log(D2_r*T_star*(1 - C2_r * exp(-c2_r * T_star))+1);
+      return 1E-20 * 5E15 * pi * pow(b0, 2) * log(D2_r*T_star*(1 - C2_r * exp(-c2_r * T_star))+1);
     }
 
   } else {
@@ -1988,7 +1992,7 @@ void CSU2TCLib::DiffusionCoeffGY(){
 
         const su2double kb = BOLTZMANN_CONSTANT;
 
-        const su2double T_col = (iSpecies == 0 && ionization) ? Tve : T; 
+        const su2double T_col = ((iSpecies == 0 || jSpecies == 0) && ionization) ? Tve : T;
 
         su2double d1_ij = ComputeCollisionDelta(iSpecies, jSpecies, Mi, Mj, T_col, true);
 
@@ -2019,7 +2023,7 @@ void CSU2TCLib::ViscosityGY(){
       const su2double Mj    = (MolarMass[jSpecies] + EPS);
       const su2double gam_j = rhos[jSpecies] / (Density*Mj);
 
-      const su2double T_col = (iSpecies == 0 && ionization) ? Tve : T; 
+      const su2double T_col = ((iSpecies == 0 || jSpecies == 0) && ionization) ? Tve : T;
 
       su2double d2_ij = ComputeCollisionDelta(iSpecies, jSpecies, Mi, Mj, T_col, false);
 
